@@ -5,6 +5,10 @@
 <h1 align="center">📷 咔嚓拍立得 · Kacha Polaroid</h1>
 
 <p align="center">
+  <b>中文</b> · <a href="README_EN.md">English</a>
+</p>
+
+<p align="center">
   <b>哥哥画给妹妹的奶油像素风小相机 🍓</b><br>
   <sub>夜弦星曜 × 白泽千夏 一起打磨的 Windows 截图小工具</sub>
 </p>
