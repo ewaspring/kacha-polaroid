@@ -107,77 +107,307 @@ namespace KachaPolaroid
         }
     }
 
+    /// <summary>
+    /// Long-screenshot stitching that ignores fixed / sticky areas.
+    /// Fixed top headers, fixed bottom bars (e.g. a chat "Type your message..." input) and
+    /// floating buttons pinned above them (e.g. a scroll-to-bottom "down" circle) do not move
+    /// when the page scrolls. They are detected per frame pair, excluded from overlap matching,
+    /// and kept only once: the top band from the first frame, the bottom band from the last frame.
+    /// </summary>
     public static class ImageStitcher
     {
-        public static int FindVerticalOverlap(Bitmap prev, Bitmap next, out bool identical)
-        {
-            identical = false;
-            int w = Math.Min(prev.Width, next.Width);
-            int h = Math.Min(prev.Height, next.Height);
-            if (w < 16 || h < 32) return -1;
+        private const int ScrollbarPx = 18;
+        private const int PixTol = 12;
 
-            BitmapData dPrev = prev.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
-            BitmapData dNext = next.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        private class Pixels
+        {
+            public byte[] B;
+            public int Stride;
+            public int W;
+            public int H;
+        }
+
+        private static Pixels Read(Bitmap bmp, int w, int h)
+        {
+            Pixels p = new Pixels();
+            p.W = w; p.H = h;
+            BitmapData d = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
             try
             {
-                byte[] bPrev = new byte[dPrev.Stride * h];
-                byte[] bNext = new byte[dNext.Stride * h];
-                Marshal.Copy(dPrev.Scan0, bPrev, 0, bPrev.Length);
-                Marshal.Copy(dNext.Scan0, bNext, 0, bNext.Length);
-
-                int stepX = Math.Max(2, w / 80);
-                int marginX = Math.Min(16, w / 10);
-
-                double sameDiff = MeasureBandDiff(bPrev, dPrev.Stride, bNext, dNext.Stride, h / 6, h / 6, h * 2 / 3, marginX, w - marginX, stepX, 4);
-                if (sameDiff < 1.8)
-                {
-                    identical = true;
-                    return -1;
-                }
-
-                // Search overlap: bottom ov rows of prev vs top ov rows of next
-                int minOv = Math.Min(28, h / 5);
-                int maxOv = h - 12;
-
-                int bestOv = -1;
-                double bestScore = 16.0;
-
-                for (int ov = maxOv; ov >= minOv; ov -= 4)
-                {
-                    int bandH = Math.Min(ov, 64);
-                    int prevStartY = h - ov;
-                    double diff = MeasureBandDiff(bPrev, dPrev.Stride, bNext, dNext.Stride, prevStartY, 0, bandH, marginX, w - marginX, stepX, 3);
-                    if (diff < bestScore)
-                    {
-                        bestScore = diff;
-                        bestOv = ov;
-                    }
-                }
-
-                if (bestOv < 0) return 0;
-
-                int refinedOv = bestOv;
-                double refinedScore = bestScore;
-                int lo = Math.Max(minOv, bestOv - 5);
-                int hi = Math.Min(maxOv, bestOv + 5);
-                for (int ov = lo; ov <= hi; ov++)
-                {
-                    int bandH = Math.Min(ov, 80);
-                    double diff = MeasureBandDiff(bPrev, dPrev.Stride, bNext, dNext.Stride, h - ov, 0, bandH, marginX, w - marginX, stepX, 2);
-                    if (diff < refinedScore)
-                    {
-                        refinedScore = diff;
-                        refinedOv = ov;
-                    }
-                }
-
-                return refinedScore < 14.0 ? refinedOv : 0;
+                p.Stride = d.Stride;
+                p.B = new byte[d.Stride * h];
+                Marshal.Copy(d.Scan0, p.B, 0, p.B.Length);
             }
-            finally
+            finally { bmp.UnlockBits(d); }
+            return p;
+        }
+
+        private static int PixDiff(byte[] a, int ia, byte[] b, int ib)
+        {
+            int d0 = Math.Abs(a[ia] - b[ib]);
+            int d1 = Math.Abs(a[ia + 1] - b[ib + 1]);
+            int d2 = Math.Abs(a[ia + 2] - b[ib + 2]);
+            return Math.Max(d0, Math.Max(d1, d2));
+        }
+
+        private static int ContentWidth(int w)
+        {
+            return w > 80 ? w - ScrollbarPx : w;
+        }
+
+        private static bool RowUniform(Pixels p, int y, int w)
+        {
+            int[] hist = new int[256];
+            int off = y * p.Stride;
+            int[] chan = new int[3];
+            for (int c = 0; c < 3; c++)
             {
-                prev.UnlockBits(dPrev);
-                next.UnlockBits(dNext);
+                Array.Clear(hist, 0, 256);
+                for (int x = 0; x < w; x++) hist[p.B[off + x * 4 + c]]++;
+                int acc = 0, med = 0;
+                for (int v = 0; v < 256; v++)
+                {
+                    acc += hist[v];
+                    if (acc * 2 >= w) { med = v; break; }
+                }
+                chan[c] = med;
             }
+            int outliers = 0;
+            for (int x = 0; x < w; x++)
+            {
+                int i = off + x * 4;
+                int d = Math.Max(Math.Abs(p.B[i] - chan[0]), Math.Max(Math.Abs(p.B[i + 1] - chan[1]), Math.Abs(p.B[i + 2] - chan[2])));
+                if (d > 20) outliers++;
+            }
+            return outliers < w * 0.01;
+        }
+
+        /// <summary>
+        /// Finds the fixed top band and fixed bottom band (including floating overlays just
+        /// above a fixed bottom bar) between two consecutive frames.
+        /// </summary>
+        public static void DetectStaticBands(Bitmap prev, Bitmap curr, out int topStatic, out int bottomStatic)
+        {
+            topStatic = 0;
+            bottomStatic = 0;
+            int w = Math.Min(prev.Width, curr.Width);
+            int h = Math.Min(prev.Height, curr.Height);
+            if (w < 16 || h < 32) return;
+            Pixels a = Read(prev, w, h);
+            Pixels b = Read(curr, w, h);
+            int cw = ContentWidth(w);
+
+            bool[] same = new bool[h];
+            bool[] uniform = new bool[h];
+            int[] changedCount = new int[h];
+            for (int y = 0; y < h; y++)
+            {
+                int oa = y * a.Stride, ob = y * b.Stride;
+                long sum = 0; int unchanged = 0, changed = 0;
+                for (int x = 0; x < cw; x++)
+                {
+                    int d = PixDiff(a.B, oa + x * 4, b.B, ob + x * 4);
+                    sum += d;
+                    if (d <= PixTol) unchanged++; else changed++;
+                }
+                double mean = (double)sum / cw;
+                double sameFrac = (double)unchanged / cw;
+                same[y] = mean <= 3.0 || sameFrac >= 0.85;
+                changedCount[y] = changed;
+                uniform[y] = RowUniform(a, y, cw);
+            }
+
+            int yTop = 0;
+            while (yTop < h && same[yTop]) yTop++;
+            int top = yTop;
+            if (top > 0)
+            {
+                bool allUni = true;
+                for (int y = 0; y < top; y++) if (!uniform[y]) { allUni = false; break; }
+                if (allUni) top = 0;
+            }
+
+            int yBot = h - 1;
+            while (yBot >= 0 && same[yBot]) yBot--;
+            int bot = h - 1 - yBot;
+            if (bot > 0)
+            {
+                bool allUni = true;
+                for (int y = h - bot; y < h; y++) if (!uniform[y]) { allUni = false; break; }
+                if (allUni) bot = 0;
+            }
+
+            // Floating overlays (e.g. a scroll-to-bottom button) sitting just above the fixed bottom bar:
+            // rows where a narrow run of pixels stayed identical while the rest of the row scrolled.
+            if (bot > 0)
+            {
+                int zone = Math.Max(60, h / 6);
+                int y0 = Math.Max(top, h - bot - zone);
+                int minOverlay = h;
+                for (int y = h - bot - 1; y >= y0; y--)
+                {
+                    if (uniform[y]) continue;
+                    if ((double)changedCount[y] / cw < 0.03) continue;
+                    int oa = y * a.Stride, ob = y * b.Stride;
+                    bool found = false;
+                    int x = 0;
+                    while (x < cw && !found)
+                    {
+                        if (PixDiff(a.B, oa + x * 4, b.B, ob + x * 4) <= PixTol)
+                        {
+                            int s = x;
+                            while (x < cw && PixDiff(a.B, oa + x * 4, b.B, ob + x * 4) <= PixTol) x++;
+                            int len = x - s;
+                            if (len >= 12 && len <= (int)(cw * 0.30))
+                            {
+                                int contrast = 0;
+                                for (int c = 0; c < 3; c++)
+                                {
+                                    int mn = 255, mx = 0;
+                                    for (int xx = s; xx < x; xx++)
+                                    {
+                                        int v = a.B[oa + xx * 4 + c];
+                                        if (v < mn) mn = v;
+                                        if (v > mx) mx = v;
+                                    }
+                                    contrast = Math.Max(contrast, mx - mn);
+                                }
+                                if (contrast > 30) found = true;
+                            }
+                        }
+                        else x++;
+                    }
+                    if (found) minOverlay = y;
+                }
+                if (minOverlay < h) bot = h - minOverlay;
+            }
+
+            int minMid = Math.Max(80, h / 3);
+            if (top + bot > h - minMid)
+            {
+                int excess = top + bot - (h - minMid);
+                if (bot >= top)
+                {
+                    int red = Math.Min(bot, excess); bot -= red; excess -= red;
+                    top -= Math.Min(top, excess);
+                }
+                else
+                {
+                    int red = Math.Min(top, excess); top -= red; excess -= red;
+                    bot -= Math.Min(bot, excess);
+                }
+            }
+            topStatic = top;
+            bottomStatic = bot;
+        }
+
+        private static double BlockDiff(Pixels a, Pixels b, int yA, int yB, int rows, int cw)
+        {
+            long total = 0;
+            for (int dy = 0; dy < rows; dy++)
+            {
+                int oa = (yA + dy) * a.Stride;
+                int ob = (yB + dy) * b.Stride;
+                for (int x = 0; x < cw; x++)
+                {
+                    int ia = oa + x * 4, ib = ob + x * 4;
+                    total += Math.Abs(a.B[ia] - b.B[ib]) + Math.Abs(a.B[ia + 1] - b.B[ib + 1]) + Math.Abs(a.B[ia + 2] - b.B[ib + 2]);
+                }
+            }
+            long count = (long)rows * cw * 3;
+            return count == 0 ? 999.0 : (double)total / count;
+        }
+
+        /// <summary>
+        /// Rows the content scrolled down between prev and curr, matched only inside the
+        /// scrolling band [topStatic, H - bottomStatic) and ignoring the right scrollbar.
+        /// Returns -1 when no reliable match exists. identical is true when the frames are the same.
+        /// </summary>
+        public static int FindScrollShift(Bitmap prev, Bitmap curr, int topStatic, int bottomStatic, out bool identical)
+        {
+            identical = false;
+            int w = Math.Min(prev.Width, curr.Width);
+            int h = Math.Min(prev.Height, curr.Height);
+            if (w < 16 || h < 32) return -1;
+            Pixels a = Read(prev, w, h);
+            Pixels b = Read(curr, w, h);
+            int cw = w > 60 ? w - ScrollbarPx : w;
+
+            double same = BlockDiff(a, b, h / 6, h / 6, Math.Max(1, h * 2 / 3), cw) ;
+            if (same < 1.0) { identical = true; return -1; }
+
+            int b0 = Math.Max(0, Math.Min(topStatic, h - 1));
+            int b1 = h - Math.Max(0, bottomStatic);
+            int bh = b1 - b0;
+            if (bh < 24) return -1;
+            int stripH = Math.Max(12, Math.Min(48, bh / 3));
+            int ps = b1 - stripH;
+
+            int n = ps - b0 + 1;
+            if (n <= 0) return -1;
+            double[] scores = new double[n];
+            double[] strips = new double[n];
+            double minScore = double.MaxValue;
+            for (int y = b0; y <= ps; y++)
+            {
+                double dd = BlockDiff(a, b, ps, y, stripH, cw);
+                int ctx = Math.Min(Math.Min(ps - b0, y - b0), 96);
+                double score = dd;
+                if (ctx > 0)
+                {
+                    double dc = BlockDiff(a, b, ps - ctx, y - ctx, ctx, cw);
+                    score = 0.5 * dd + 0.5 * dc;
+                }
+                scores[y - b0] = score;
+                strips[y - b0] = dd;
+                if (score < minScore) minScore = score;
+            }
+            const double thr = 6.0;
+            if (minScore > thr) return -1;
+            // Among near-best candidates prefer the lowest position in curr (smallest scroll),
+            // so repeated paragraphs are not matched to an earlier copy and pasted twice.
+            int bestY = -1;
+            for (int i = 0; i < n; i++)
+            {
+                if (scores[i] <= minScore + 1.5 && strips[i] <= thr) bestY = b0 + i;
+            }
+            if (bestY < 0) return -1;
+            return ps - bestY;
+        }
+
+        public static Bitmap CopyRows(Bitmap src, int y0, int y1)
+        {
+            int rows = Math.Max(1, y1 - y0);
+            Bitmap dst = new Bitmap(src.Width, rows, PixelFormat.Format32bppArgb);
+            using (Graphics g = Graphics.FromImage(dst))
+            {
+                if (y1 > y0)
+                    g.DrawImage(src, new Rectangle(0, 0, src.Width, rows), new Rectangle(0, y0, src.Width, rows), GraphicsUnit.Pixel);
+            }
+            return dst;
+        }
+
+        public static Bitmap AppendRows(Bitmap dst, Bitmap src, int y0, int y1)
+        {
+            int add = y1 - y0;
+            if (add <= 0) return dst;
+            Bitmap merged = new Bitmap(dst.Width, dst.Height + add, PixelFormat.Format32bppArgb);
+            using (Graphics g = Graphics.FromImage(merged))
+            {
+                g.DrawImageUnscaled(dst, 0, 0);
+                g.DrawImage(src, new Rectangle(0, dst.Height, Math.Min(dst.Width, src.Width), add),
+                    new Rectangle(0, y0, Math.Min(dst.Width, src.Width), add), GraphicsUnit.Pixel);
+            }
+            dst.Dispose();
+            return merged;
+        }
+
+        public static Bitmap TrimBottom(Bitmap dst, int cut)
+        {
+            if (cut <= 0 || dst.Height - cut < 1) return dst;
+            Bitmap t = CopyRows(dst, 0, dst.Height - cut);
+            dst.Dispose();
+            return t;
         }
 
         // Fraction of pixels in the middle vertical band (15%..80% of height, skipping
@@ -223,26 +453,6 @@ namespace KachaPolaroid
                 next.UnlockBits(dNext);
             }
         }
-
-        private static double MeasureBandDiff(byte[] a, int strideA, byte[] b, int strideB,
-            int yA, int yB, int bandH, int x0, int x1, int stepX, int stepY)
-        {
-            long total = 0;
-            long count = 0;
-            for (int dy = 0; dy < bandH; dy += stepY)
-            {
-                int offA = (yA + dy) * strideA;
-                int offB = (yB + dy) * strideB;
-                for (int x = x0; x < x1; x += stepX)
-                {
-                    int ia = offA + x * 4;
-                    int ib = offB + x * 4;
-                    total += Math.Abs(a[ia] - b[ib]) + Math.Abs(a[ia + 1] - b[ib + 1]) + Math.Abs(a[ia + 2] - b[ib + 2]);
-                    count += 3;
-                }
-            }
-            return count == 0 ? 999.0 : (double)total / count;
-        }
     }
 
     // Static root keeps the running session alive (no local reference is held by the caller).
@@ -260,6 +470,10 @@ namespace KachaPolaroid
         private readonly Timer _timer;
         private Bitmap _stitched;
         private Bitmap _lastFrame;
+        private int _bandTop = 0;
+        private int _bandBottom = 0;
+        private int _stitchedBottom = 0;
+        private bool _bandStarted = false;
         private int _bottomCount = 0;
         private int _ticks = 0;
         private int _noMoveScrolls = 0;
@@ -509,10 +723,21 @@ namespace KachaPolaroid
             Bitmap frame = Native.CaptureScreenRegion(_screenRegion);
             double changed = ImageStitcher.MiddleBandChangedFraction(_lastFrame, frame);
             bool identical;
-            int overlap = ImageStitcher.FindVerticalOverlap(_lastFrame, frame, out identical);
+            int shift = -1;
+            int pairTop = 0, pairBottom = 0;
+            bool sameSize = frame.Width == _lastFrame.Width && frame.Height == _lastFrame.Height;
+            if (sameSize)
+            {
+                ImageStitcher.DetectStaticBands(_lastFrame, frame, out pairTop, out pairBottom);
+                // Bands only grow during a session so a band missed on one pair stays excluded.
+                int useTop = Math.Max(_bandTop, pairTop);
+                int useBottom = Math.Max(_bandBottom, pairBottom);
+                shift = ImageStitcher.FindScrollShift(_lastFrame, frame, useTop, useBottom, out identical);
+            }
+            else identical = false;
 
             bool moved = changed >= 0.005 && !identical;
-            bool bottomCandidate = !moved || (overlap > 0 && overlap >= (int)(0.98 * frame.Height));
+            bool bottomCandidate = !moved || (shift == 0);
 
             if (_wheelSentSinceCheck)
             {
@@ -526,24 +751,37 @@ namespace KachaPolaroid
                 _sawMotion = true;
                 _postedNoMotion = 0;
                 _noMoveScrolls = 0;
-                int addH = overlap > 0 ? frame.Height - overlap : 0;
-                if (overlap <= 0)
+                bool accepted = false;
+                if (sameSize && shift > 0)
                 {
-                    addH = 0;
-                }
-                if (addH > 2 && _stitched.Height + addH <= MaxHeight)
-                {
-                    Bitmap merged = new Bitmap(_stitched.Width, _stitched.Height + addH, PixelFormat.Format32bppArgb);
-                    using (Graphics g = Graphics.FromImage(merged))
+                    _bandTop = Math.Max(_bandTop, pairTop);
+                    _bandBottom = Math.Max(_bandBottom, pairBottom);
+                    int h = frame.Height;
+                    int bandEnd = h - _bandBottom; // exclusive end of the scrolling band
+                    if (!_bandStarted)
                     {
-                        g.DrawImageUnscaled(_stitched, 0, 0);
-                        g.DrawImage(frame, new Rectangle(0, _stitched.Height, frame.Width, addH),
-                            new Rectangle(0, overlap, frame.Width, addH), GraphicsUnit.Pixel);
+                        // First accepted scroll: keep the first frame only down to the bottom of
+                        // the scrolling band (fixed bottom bar / floating button come back at the end).
+                        Bitmap head = ImageStitcher.CopyRows(_stitched, 0, bandEnd);
+                        _stitched.Dispose();
+                        _stitched = head;
+                        _bandStarted = true;
+                        _stitchedBottom = _bandBottom;
                     }
-                    _stitched.Dispose();
-                    _stitched = merged;
+                    else if (_bandBottom > _stitchedBottom)
+                    {
+                        // Bottom band grew (e.g. floating button detected): drop rows that now belong to it.
+                        _stitched = ImageStitcher.TrimBottom(_stitched, _bandBottom - _stitchedBottom);
+                        _stitchedBottom = _bandBottom;
+                    }
+                    if (shift > 2 && bandEnd - shift >= 0 && _stitched.Height + shift <= MaxHeight)
+                    {
+                        // Append only newly revealed rows inside the scrolling band.
+                        _stitched = ImageStitcher.AppendRows(_stitched, frame, bandEnd - shift, bandEnd);
+                    }
+                    accepted = true;
                 }
-                if (overlap > 0 || addH > 2)
+                if (accepted)
                 {
                     _lastFrame.Dispose();
                     _lastFrame = frame;
@@ -608,6 +846,13 @@ namespace KachaPolaroid
             if (_finished) return;
             _finished = true;
             _timer.Stop();
+            if (_bandStarted && _bandBottom > 0 && _stitched != null && _lastFrame != null
+                && _lastFrame.Width == _stitched.Width && _bandBottom < _lastFrame.Height)
+            {
+                // Fixed bottom bar (and floating button above it) from the final frame, exactly once.
+                _stitched = ImageStitcher.AppendRows(_stitched, _lastFrame, _lastFrame.Height - _bandBottom, _lastFrame.Height);
+            }
+            AppLogger.Log("LongScroll bands top=" + _bandTop + " bottom=" + _bandBottom);
             Bitmap result = _stitched != null ? new Bitmap(_stitched) : null;
             AppLogger.Log("LongScroll finished height=" + (result != null ? result.Height : 0));
             Dispose();
