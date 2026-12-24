@@ -1,0 +1,18 @@
+# build output
+*.exe
+*.pdb
+*.dll
+
+# local runtime files
+settings.json
+kacha.log
+screenshots/
+
+# backups & temp
+*.bak
+*.bak-*
+*.zip
+*.tmp
+Thumbs.db
+desktop.ini
+.vs/

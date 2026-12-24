@@ -1,0 +1,13 @@
+{
+  "annotateVk": 106,
+  "annotateMods": 0,
+  "quickVk": 109,
+  "quickMods": 0,
+  "autoStart": false,
+  "shutterSound": true,
+  "saveDir": "",
+  "format": "png",
+  "quickAlsoSave": false,
+  "includeCursor": false,
+  "scrollSpeed": 1
+}
