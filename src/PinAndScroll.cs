@@ -814,6 +814,12 @@ namespace KachaPolaroid
 
         private Native.LowLevelProc _hookProc;
         private IntPtr _hook = IntPtr.Zero;
+        private Native.LowLevelProc _mouseHookProc;
+        private IntPtr _mouseHook = IntPtr.Zero;
+        private bool _autoMovedSinceStart = false;
+        private bool _cursorParked = false;
+        private Point _savedCursor;
+        private Point _parkedCursor;
 
         public LongScrollSession(Rectangle screenRegion)
         {
@@ -989,7 +995,23 @@ namespace KachaPolaroid
             }
             catch { _hook = IntPtr.Zero; }
 
-            AppLogger.Log("LongScroll start region=" + _screenRegion + " target=0x" + _targetWnd.ToInt64().ToString("X") + " hook=" + (_hook != IntPtr.Zero));
+            try
+            {
+                _mouseHookProc = MouseHook;
+                _mouseHook = Native.SetWindowsHookEx(14, _mouseHookProc, Native.GetModuleHandle(null), 0);
+            }
+            catch { _mouseHook = IntPtr.Zero; }
+
+            // Always begin in auto mode. The click that starts long-scroll leaves the
+            // cursor on the capture toolbar, which sits where this control bar appears.
+            _manualMode = false;
+            _autoMovedSinceStart = false;
+            _btnMode.Text = "暂停";
+            _btnMode.BackColor = PixelPalette.CreamShade;
+            _statusLabel.Text = "截长图 · " + _stitched.Height + " px";
+            _savedCursor = Cursor.Position;
+
+            AppLogger.Log("LongScroll start region=" + _screenRegion + " target=0x" + _targetWnd.ToInt64().ToString("X") + " hook=" + (_hook != IntPtr.Zero) + " mouseHook=" + (_mouseHook != IntPtr.Zero));
             SendScroll();
             _timer.Start();
         }
@@ -1000,6 +1022,7 @@ namespace KachaPolaroid
             _manualMode = true;
             _wheelSentSinceCheck = false;
             _bottomCount = 0;
+            RestoreParkedCursor();
             _timer.Interval = ManualIntervalMs;
             _btnMode.Text = "继续自动";
             _btnMode.BackColor = PixelPalette.Lemon;
@@ -1012,10 +1035,12 @@ namespace KachaPolaroid
             if (!_manualMode || _finished) return;
             _manualMode = false;
             _anchor = Cursor.Position;
-            _ignoreControlBarUntilLeave = CursorNearControlBar();
+            _ignoreControlBarUntilLeave = true;
             _bottomCount = 0;
             _noMoveScrolls = 0;
             _unmatchedStable = 0;
+            _autoMovedSinceStart = false;
+            _wheelSentSinceCheck = false;
             ClearPendingFrame();
             _timer.Interval = AutoIntervalMs();
             _btnMode.Text = "暂停";
@@ -1059,40 +1084,84 @@ namespace KachaPolaroid
             return sp == 0 ? -120 : (sp == 2 ? -480 : -240);
         }
 
-        // Returns true if a scroll was actually sent. Never moves the cursor.
+        private Point ScrollCenter()
+        {
+            return new Point(_screenRegion.Left + _screenRegion.Width / 2, _screenRegion.Top + _screenRegion.Height / 2);
+        }
+
+        private bool CursorOverScrollRegion()
+        {
+            Point cur = Cursor.Position;
+            if (!_screenRegion.Contains(cur)) return false;
+            if (_controlForm.Bounds.Contains(cur)) return false;
+            return true;
+        }
+
+        private void ParkCursorInScrollRegion()
+        {
+            if (CursorOverScrollRegion()) return;
+            Point center = ScrollCenter();
+            if (!_cursorParked)
+            {
+                _savedCursor = Cursor.Position;
+                _cursorParked = true;
+            }
+            Native.SetCursorPos(center.X, center.Y);
+            _parkedCursor = center;
+        }
+
+        private void RestoreParkedCursor()
+        {
+            if (!_cursorParked) return;
+            Point cur = Cursor.Position;
+            int dx = cur.X - _parkedCursor.X;
+            int dy = cur.Y - _parkedCursor.Y;
+            if (dx * dx + dy * dy <= 12 * 12)
+            {
+                try { Native.SetCursorPos(_savedCursor.X, _savedCursor.Y); } catch { }
+            }
+            _cursorParked = false;
+        }
+
+        // Real SendInput wheel only. Posted WM_MOUSEWHEEL is ignored by Chromium/Electron/chat.
+        // Cursor position never switches the session into manual mode.
         private bool SendScroll()
         {
             if (_manualMode) return false;
-            if (_ignoreControlBarUntilLeave && !CursorNearControlBar())
-                _ignoreControlBarUntilLeave = false;
-
-            if ((!_ignoreControlBarUntilLeave && CursorNearControlBar()) || CursorMovedAway())
-            {
-                EnterManualMode("cursor moved");
-                return false;
-            }
-
             int delta = WheelDelta();
-            Point cur = Cursor.Position;
-            if (_screenRegion.Contains(cur) && !_controlForm.Bounds.Contains(cur))
-            {
-                Native.SendMouseWheel(delta);
-                _usedPost = false;
-                _wheelSentSinceCheck = true;
-                return true;
-            }
+            ParkCursorInScrollRegion();
+            Native.SendMouseWheel(delta);
+            _usedPost = false;
+            _wheelSentSinceCheck = true;
+            return true;
+        }
 
-            if (_targetWnd != IntPtr.Zero)
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MSLLHOOKSTRUCT
+        {
+            public Native.POINT pt;
+            public uint mouseData;
+            public uint flags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
+
+        private IntPtr MouseHook(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0 && !_finished && !_manualMode)
             {
-                Point center = new Point(_screenRegion.Left + _screenRegion.Width / 2, _screenRegion.Top + _screenRegion.Height / 2);
-                if (Native.PostMouseWheel(_targetWnd, center, delta))
+                int msg = wParam.ToInt32();
+                if (msg == 0x020A)
                 {
-                    _usedPost = true;
-                    _wheelSentSinceCheck = true;
-                    return true;
+                    MSLLHOOKSTRUCT info = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
+                    bool injected = (info.flags & 0x00000001) != 0;
+                    if (!injected)
+                    {
+                        try { _controlForm.BeginInvoke((MethodInvoker)delegate { EnterManualMode("user wheel"); }); } catch { }
+                    }
                 }
             }
-            return false;
+            return Native.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
         }
 
         private void OnTick(object sender, EventArgs e)
@@ -1128,6 +1197,7 @@ namespace KachaPolaroid
             if (moved)
             {
                 _sawMotion = true;
+                if (!_manualMode) _autoMovedSinceStart = true;
                 _postedNoMotion = 0;
                 _noMoveScrolls = 0;
                 bool accepted = false;
@@ -1186,7 +1256,7 @@ namespace KachaPolaroid
                             _pendingFrame = new Bitmap(frame);
                             _unmatchedStable = 1;
                         }
-                        if (_unmatchedStable >= 3)
+                        if (_unmatchedStable >= 3 && !FramesShareContent(_lastFrame, frame))
                         {
                             _bandTop = Math.Max(_bandTop, pairTop);
                             _bandBottom = Math.Max(_bandBottom, pairBottom);
@@ -1237,7 +1307,7 @@ namespace KachaPolaroid
 
             if (!_manualMode && _bottomCount >= 2)
             {
-                if (!_sawMotion)
+                if (!_autoMovedSinceStart)
                 {
                     _bottomCount = 0;
                     EnterManualMode("no auto motion");
@@ -1268,6 +1338,20 @@ namespace KachaPolaroid
                     }
                 }
             }
+        }
+
+
+        private static bool FramesShareContent(Bitmap prev, Bitmap curr)
+        {
+            if (prev == null || curr == null) return false;
+            if (prev.Width != curr.Width || prev.Height != curr.Height) return false;
+            bool ident;
+            int down = ImageStitcher.FindScrollShift(prev, curr, 0, 0, out ident);
+            if (ident || down > 0) return true;
+            int up = ImageStitcher.FindScrollShift(curr, prev, 0, 0, out ident);
+            if (ident || up > 0) return true;
+            double changed = ImageStitcher.MiddleBandChangedFraction(prev, curr);
+            return changed < 0.35;
         }
 
         private void FinishAndPreview()
@@ -1310,6 +1394,12 @@ namespace KachaPolaroid
                 try { Native.UnhookWindowsHookEx(_hook); } catch { }
                 _hook = IntPtr.Zero;
             }
+            if (_mouseHook != IntPtr.Zero)
+            {
+                try { Native.UnhookWindowsHookEx(_mouseHook); } catch { }
+                _mouseHook = IntPtr.Zero;
+            }
+            try { RestoreParkedCursor(); } catch { }
             try { _timer.Dispose(); } catch { }
             try { _frameForm.Close(); _frameForm.Dispose(); } catch { }
             try { _controlForm.Close(); _controlForm.Dispose(); } catch { }
