@@ -177,14 +177,16 @@ namespace KachaPolaroid
             {
                 int i = off + x * 4;
                 int d = Math.Max(Math.Abs(p.B[i] - chan[0]), Math.Max(Math.Abs(p.B[i + 1] - chan[1]), Math.Abs(p.B[i + 2] - chan[2])));
-                if (d > 20) outliers++;
+                if (d > 18) outliers++;
             }
-            return outliers < w * 0.01;
+            return outliers < Math.Max(3, (int)(w * 0.008));
         }
 
         /// <summary>
         /// Finds the fixed top band and fixed bottom band (including floating overlays just
         /// above a fixed bottom bar) between two consecutive frames.
+        /// Trims trailing/leading uniform background rows so sparse chat windows never absorb
+        /// blank padding or short chat bubbles into the static bands.
         /// </summary>
         public static void DetectStaticBands(Bitmap prev, Bitmap curr, out int topStatic, out int bottomStatic)
         {
@@ -197,57 +199,65 @@ namespace KachaPolaroid
             Pixels b = Read(curr, w, h);
             int cw = ContentWidth(w);
 
+            // Estimate dominant background colour from the middle scrolling region (20%..80%)
+            // so we only trim blank scrollable padding matching the page background, never
+            // solid-coloured header/footer bars or horizontal border lines.
+            int bg0, bg1, bg2;
+            EstimateBackground(a, h / 5, Math.Max(h / 5 + 1, h * 4 / 5), cw, out bg0, out bg1, out bg2);
+
             bool[] same = new bool[h];
             bool[] uniform = new bool[h];
+            bool[] blankBg = new bool[h];
             int[] changedCount = new int[h];
             for (int y = 0; y < h; y++)
             {
                 int oa = y * a.Stride, ob = y * b.Stride;
-                long sum = 0; int unchanged = 0, changed = 0;
+                long sum = 0; int unchanged = 0, changed = 0, nonBg = 0;
                 for (int x = 0; x < cw; x++)
                 {
-                    int d = PixDiff(a.B, oa + x * 4, b.B, ob + x * 4);
+                    int ia = oa + x * 4, ib = ob + x * 4;
+                    int d = PixDiff(a.B, ia, b.B, ib);
                     sum += d;
                     if (d <= PixTol) unchanged++; else changed++;
+                    if (Math.Abs(a.B[ia] - bg0) > 10 || Math.Abs(a.B[ia + 1] - bg1) > 10 || Math.Abs(a.B[ia + 2] - bg2) > 10)
+                        nonBg++;
                 }
                 double mean = (double)sum / cw;
                 double sameFrac = (double)unchanged / cw;
-                same[y] = mean <= 3.0 || sameFrac >= 0.85;
+                // Strict equality: allows a blinking text cursor (~0.5%) while never
+                // treating a scrolled short chat bubble (5-15% width) as static.
+                same[y] = sameFrac >= 0.97 && mean <= 2.5;
                 changedCount[y] = changed;
-                uniform[y] = RowUniform(a, y, cw);
+                uniform[y] = RowUniform(a, y, cw) && RowUniform(b, y, cw);
+                blankBg[y] = uniform[y] && nonBg < Math.Max(3, (int)(cw * 0.008));
             }
 
             int yTop = 0;
             while (yTop < h && same[yTop]) yTop++;
             int top = yTop;
-            if (top > 0)
-            {
-                bool allUni = true;
-                for (int y = 0; y < top; y++) if (!uniform[y]) { allUni = false; break; }
-                if (allUni) top = 0;
-            }
+            // Trim blank scrollable padding below the actual header (never border lines or coloured bars).
+            while (top > 0 && blankBg[top - 1]) top--;
 
             int yBot = h - 1;
             while (yBot >= 0 && same[yBot]) yBot--;
             int bot = h - 1 - yBot;
-            if (bot > 0)
-            {
-                bool allUni = true;
-                for (int y = h - bot; y < h; y++) if (!uniform[y]) { allUni = false; break; }
-                if (allUni) bot = 0;
-            }
+            // Trim blank scrollable padding above the actual bottom bar (never border lines or coloured bars).
+            while (bot > 0 && blankBg[h - bot]) bot--;
 
             // Floating overlays (e.g. a scroll-to-bottom button) sitting just above the fixed bottom bar:
-            // rows where a narrow run of pixels stayed identical while the rest of the row scrolled.
+            // require a contiguous vertical block (>= 8 rows, allowing at most 1 gap row) where a
+            // narrow high-contrast run stayed identical while the rest of the row scrolled.
             if (bot > 0)
             {
-                int zone = Math.Max(60, h / 6);
+                int zone = Math.Min(90, Math.Max(48, h / 7));
                 int y0 = Math.Max(top, h - bot - zone);
-                int minOverlay = h;
-                for (int y = h - bot - 1; y >= y0; y--)
+                int y1 = h - bot;
+                bool[] hasRun = new bool[h];
+                int minChanged = Math.Max(8, cw / 50);
+                for (int y = y1 - 1; y >= y0; y--)
                 {
                     if (uniform[y]) continue;
-                    if ((double)changedCount[y] / cw < 0.03) continue;
+                    if (changedCount[y] < minChanged) continue;
                     int oa = y * a.Stride, ob = y * b.Stride;
                     bool found = false;
                     int x = 0;
@@ -258,7 +268,7 @@ namespace KachaPolaroid
                             int s = x;
                             while (x < cw && PixDiff(a.B, oa + x * 4, b.B, ob + x * 4) <= PixTol) x++;
                             int len = x - s;
-                            if (len >= 12 && len <= (int)(cw * 0.30))
+                            if (len >= 12 && len <= (int)(cw * 0.25))
                             {
                                 int contrast = 0;
                                 for (int c = 0; c < 3; c++)
@@ -277,12 +287,44 @@ namespace KachaPolaroid
                         }
                         else x++;
                     }
-                    if (found) minOverlay = y;
+                    hasRun[y] = found;
+                }
+
+                // Scan upward from y1 - 1 for a vertical block of >= 8 overlay rows.
+                int minOverlay = h;
+                int runStart = -1;
+                int runHits = 0;
+                int gap = 0;
+                for (int y = y1 - 1; y >= y0; y--)
+                {
+                    if (hasRun[y])
+                    {
+                        if (runStart < 0) runStart = y;
+                        runHits++;
+                        gap = 0;
+                        if (runHits >= 8) minOverlay = y;
+                    }
+                    else
+                    {
+                        gap++;
+                        if (gap > 1)
+                        {
+                            runStart = -1;
+                            runHits = 0;
+                            gap = 0;
+                        }
+                    }
                 }
                 if (minOverlay < h) bot = h - minOverlay;
             }
 
-            int minMid = Math.Max(80, h / 3);
+            // Hard safety caps: always preserve at least 45% of the viewport for scrolling.
+            int maxTop = (int)(h * 0.30);
+            int maxBot = (int)(h * 0.35);
+            if (top > maxTop) top = maxTop;
+            if (bot > maxBot) bot = maxBot;
+
+            int minMid = Math.Max(100, (int)(h * 0.45));
             if (top + bot > h - minMid)
             {
                 int excess = top + bot - (h - minMid);
@@ -318,9 +360,92 @@ namespace KachaPolaroid
             return count == 0 ? 999.0 : (double)total / count;
         }
 
+        private static void EstimateBackground(Pixels a, int b0, int b1, int cw, out int bg0, out int bg1, out int bg2)
+        {
+            int bh = b1 - b0;
+            int ny = Math.Min(16, Math.Max(1, bh));
+            int nx = Math.Min(16, Math.Max(1, cw));
+            int[] h0 = new int[256];
+            int[] h1 = new int[256];
+            int[] h2 = new int[256];
+            int n = 0;
+            for (int iy = 0; iy < ny; iy++)
+            {
+                int y = b0 + (iy * bh) / ny;
+                int off = y * a.Stride;
+                for (int ix = 0; ix < nx; ix++)
+                {
+                    int x = (ix * cw) / nx;
+                    int i = off + x * 4;
+                    h0[a.B[i]]++;
+                    h1[a.B[i + 1]]++;
+                    h2[a.B[i + 2]]++;
+                    n++;
+                }
+            }
+            bg0 = MedianHist(h0, n);
+            bg1 = MedianHist(h1, n);
+            bg2 = MedianHist(h2, n);
+        }
+
+        private static int MedianHist(int[] hist, int total)
+        {
+            int acc = 0;
+            for (int v = 0; v < 256; v++)
+            {
+                acc += hist[v];
+                if (acc * 2 >= total) return v;
+            }
+            return 0;
+        }
+
+        private static void EvalOverlapFull(
+            Pixels a, Pixels b, int b0, int bh, int cw, int s,
+            int bg0, int bg1, int bg2, int colStep, int marginTop, int marginBot,
+            out double fullMae, out double activeMae, out int activeCount)
+        {
+            int ov = bh - s;
+            int dyStart = (ov > 120) ? marginTop : 0;
+            int dyEnd = (ov > 120) ? (ov - marginBot) : ov;
+            long fullSum = 0;
+            long fullPixels = 0;
+            long actSum = 0;
+            int actPixels = 0;
+            const int bgTol = 18;
+
+            for (int dy = dyStart; dy < dyEnd; dy++)
+            {
+                int oa = (b0 + s + dy) * a.Stride;
+                int ob = (b0 + dy) * b.Stride;
+                for (int x = 0; x < cw; x += colStep)
+                {
+                    int ia = oa + x * 4;
+                    int ib = ob + x * 4;
+                    int a0 = a.B[ia], a1 = a.B[ia + 1], a2 = a.B[ia + 2];
+                    int b_0 = b.B[ib], b_1 = b.B[ib + 1], b_2 = b.B[ib + 2];
+                    int d = Math.Abs(a0 - b_0) + Math.Abs(a1 - b_1) + Math.Abs(a2 - b_2);
+                    fullSum += d;
+                    fullPixels++;
+
+                    bool aAct = Math.Abs(a0 - bg0) > bgTol || Math.Abs(a1 - bg1) > bgTol || Math.Abs(a2 - bg2) > bgTol;
+                    bool bAct = Math.Abs(b_0 - bg0) > bgTol || Math.Abs(b_1 - bg1) > bgTol || Math.Abs(b_2 - bg2) > bgTol;
+                    if (aAct || bAct)
+                    {
+                        actSum += d;
+                        actPixels++;
+                    }
+                }
+            }
+            fullMae = fullPixels > 0 ? (double)fullSum / (fullPixels * 3.0) : 999.0;
+            activeMae = actPixels > 0 ? (double)actSum / (actPixels * 3.0) : 999.0;
+            activeCount = actPixels;
+        }
+
         /// <summary>
-        /// Rows the content scrolled down between prev and curr, matched only inside the
-        /// scrolling band [topStatic, H - bottomStatic) and ignoring the right scrollbar.
+        /// Rows the content scrolled down between prev and curr, matched across the FULL
+        /// overlapping region inside [topStatic, H - bottomStatic) while ignoring the right scrollbar.
+        /// Uses both full-overlap MAE and non-background (active) pixel MAE so sparse white chat
+        /// windows never falsely match blank white space or small bubbles against blank rows.
         /// Returns -1 when no reliable match exists. identical is true when the frames are the same.
         /// </summary>
         public static int FindScrollShift(Bitmap prev, Bitmap curr, int topStatic, int bottomStatic, out bool identical)
@@ -331,48 +456,245 @@ namespace KachaPolaroid
             if (w < 16 || h < 32) return -1;
             Pixels a = Read(prev, w, h);
             Pixels b = Read(curr, w, h);
-            int cw = w > 60 ? w - ScrollbarPx : w;
-
-            double same = BlockDiff(a, b, h / 6, h / 6, Math.Max(1, h * 2 / 3), cw) ;
-            if (same < 1.0) { identical = true; return -1; }
+            int cw = ContentWidth(w);
 
             int b0 = Math.Max(0, Math.Min(topStatic, h - 1));
             int b1 = h - Math.Max(0, bottomStatic);
             int bh = b1 - b0;
             if (bh < 24) return -1;
-            int stripH = Math.Max(12, Math.Min(48, bh / 3));
-            int ps = b1 - stripH;
 
-            int n = ps - b0 + 1;
-            if (n <= 0) return -1;
-            double[] scores = new double[n];
-            double[] strips = new double[n];
-            double minScore = double.MaxValue;
-            for (int y = b0; y <= ps; y++)
+            // Check identical inside the scrolling band using both MAE and changed-pixel fraction
+            // so a tiny movement on a sparse white chat isn't misclassified as identical.
+            long diffSum = 0;
+            long diffPix = 0;
+            long totalPix = (long)bh * cw;
+            for (int y = b0; y < b1; y++)
             {
-                double dd = BlockDiff(a, b, ps, y, stripH, cw);
-                int ctx = Math.Min(Math.Min(ps - b0, y - b0), 96);
-                double score = dd;
-                if (ctx > 0)
+                int oa = y * a.Stride, ob = y * b.Stride;
+                for (int x = 0; x < cw; x++)
                 {
-                    double dc = BlockDiff(a, b, ps - ctx, y - ctx, ctx, cw);
-                    score = 0.5 * dd + 0.5 * dc;
+                    int ia = oa + x * 4, ib = ob + x * 4;
+                    int d0 = Math.Abs(a.B[ia] - b.B[ib]);
+                    int d1 = Math.Abs(a.B[ia + 1] - b.B[ib + 1]);
+                    int d2 = Math.Abs(a.B[ia + 2] - b.B[ib + 2]);
+                    diffSum += d0 + d1 + d2;
+                    if (d0 > PixTol || d1 > PixTol || d2 > PixTol) diffPix++;
                 }
-                scores[y - b0] = score;
-                strips[y - b0] = dd;
-                if (score < minScore) minScore = score;
             }
-            const double thr = 6.0;
-            if (minScore > thr) return -1;
-            // Among near-best candidates prefer the lowest position in curr (smallest scroll),
-            // so repeated paragraphs are not matched to an earlier copy and pasted twice.
-            int bestY = -1;
-            for (int i = 0; i < n; i++)
+            double sameMae = totalPix > 0 ? (double)diffSum / (totalPix * 3.0) : 0.0;
+            double sameChanged = totalPix > 0 ? (double)diffPix / totalPix : 0.0;
+            if (sameMae < 0.8 && sameChanged < 0.002)
             {
-                if (scores[i] <= minScore + 1.5 && strips[i] <= thr) bestY = b0 + i;
+                identical = true;
+                return -1;
             }
-            if (bestY < 0) return -1;
-            return ps - bestY;
+
+            int minOverlap = Math.Max(24, Math.Min(48, bh / 5));
+            int maxShift = bh - minOverlap;
+            if (maxShift < 1) return -1;
+
+            int bg0, bg1, bg2;
+            EstimateBackground(a, b0, b1, cw, out bg0, out bg1, out bg2);
+
+            // Build 64-bin horizontal row signatures for fast coarse full-overlap search.
+            const int Bins = 64;
+            byte[] sigA = new byte[bh * Bins * 3];
+            byte[] sigB = new byte[bh * Bins * 3];
+            bool[] rowActA = new bool[bh];
+            bool[] rowActB = new bool[bh];
+            const int bgTol = 18;
+
+            for (int dy = 0; dy < bh; dy++)
+            {
+                int oa = (b0 + dy) * a.Stride;
+                int ob = (b0 + dy) * b.Stride;
+                int sOff = dy * Bins * 3;
+                int actA = 0, actB = 0;
+                for (int bin = 0; bin < Bins; bin++)
+                {
+                    int x0 = (bin * cw) / Bins;
+                    int x1 = ((bin + 1) * cw) / Bins;
+                    if (x1 <= x0) x1 = x0 + 1;
+                    int cnt = x1 - x0;
+                    int sa0 = 0, sa1 = 0, sa2 = 0;
+                    int sb0 = 0, sb1 = 0, sb2 = 0;
+                    for (int x = x0; x < x1; x++)
+                    {
+                        int ia = oa + x * 4, ib = ob + x * 4;
+                        int va0 = a.B[ia], va1 = a.B[ia + 1], va2 = a.B[ia + 2];
+                        int vb0 = b.B[ib], vb1 = b.B[ib + 1], vb2 = b.B[ib + 2];
+                        sa0 += va0; sa1 += va1; sa2 += va2;
+                        sb0 += vb0; sb1 += vb1; sb2 += vb2;
+                        if (Math.Abs(va0 - bg0) > bgTol || Math.Abs(va1 - bg1) > bgTol || Math.Abs(va2 - bg2) > bgTol) actA++;
+                        if (Math.Abs(vb0 - bg0) > bgTol || Math.Abs(vb1 - bg1) > bgTol || Math.Abs(vb2 - bg2) > bgTol) actB++;
+                    }
+                    int bi = sOff + bin * 3;
+                    sigA[bi] = (byte)(sa0 / cnt);
+                    sigA[bi + 1] = (byte)(sa1 / cnt);
+                    sigA[bi + 2] = (byte)(sa2 / cnt);
+                    sigB[bi] = (byte)(sb0 / cnt);
+                    sigB[bi + 1] = (byte)(sb1 / cnt);
+                    sigB[bi + 2] = (byte)(sb2 / cnt);
+                }
+                rowActA[dy] = actA >= 3;
+                rowActB[dy] = actB >= 3;
+            }
+
+            // Coarse pass: evaluate shifts s = 1..maxShift (step 2) over full overlap.
+            int numCoarse = (maxShift + 1) / 2 + 1;
+            int[] coarseS = new int[numCoarse];
+            double[] coarseScore = new double[numCoarse];
+            int cLen = 0;
+            for (int s = 1; s <= maxShift; s += 2)
+            {
+                int ov = bh - s;
+                long sumAll = 0, cntAll = 0;
+                long sumAct = 0, cntAct = 0;
+                int rowStep = ov > 120 ? 2 : 1;
+                for (int dy = 0; dy < ov; dy += rowStep)
+                {
+                    int rA = s + dy;
+                    int rB = dy;
+                    bool isAct = rowActA[rA] || rowActB[rB];
+                    int offA = rA * Bins * 3;
+                    int offB = rB * Bins * 3;
+                    int rowDiff = 0;
+                    for (int k = 0; k < Bins * 3; k++)
+                        rowDiff += Math.Abs(sigA[offA + k] - sigB[offB + k]);
+                    sumAll += rowDiff;
+                    cntAll += Bins * 3;
+                    if (isAct)
+                    {
+                        sumAct += rowDiff;
+                        cntAct += Bins * 3;
+                    }
+                }
+                double mAll = cntAll > 0 ? (double)sumAll / cntAll : 999.0;
+                double sc;
+                if (cntAct > 0)
+                {
+                    double mAct = (double)sumAct / cntAct;
+                    sc = 0.35 * mAll + 0.65 * mAct;
+                }
+                else
+                {
+                    // Pure blank overlap: penalize so it never beats real content.
+                    sc = 50.0 + mAll;
+                }
+                coarseS[cLen] = s;
+                coarseScore[cLen] = sc;
+                cLen++;
+            }
+
+            // Pick top K coarse candidates (prioritizing local minima + overall best).
+            const int TopK = 14;
+            int[] candIdx = new int[TopK];
+            double[] candVal = new double[TopK];
+            int candCount = 0;
+            for (int i = 0; i < cLen; i++)
+            {
+                bool isLocalMin = (i == 0 || coarseScore[i] <= coarseScore[i - 1])
+                               && (i == cLen - 1 || coarseScore[i] <= coarseScore[i + 1]);
+                double v = coarseScore[i];
+                if (!isLocalMin && candCount == TopK && v >= candVal[TopK - 1]) continue;
+                // Insert into sorted top-K list
+                int pos = candCount;
+                for (int j = 0; j < candCount; j++)
+                {
+                    if (v < candVal[j]) { pos = j; break; }
+                }
+                if (pos < TopK)
+                {
+                    int end = Math.Min(candCount, TopK - 1);
+                    for (int j = end; j > pos; j--)
+                    {
+                        candIdx[j] = candIdx[j - 1];
+                        candVal[j] = candVal[j - 1];
+                    }
+                    candIdx[pos] = coarseS[i];
+                    candVal[pos] = v;
+                    if (candCount < TopK) candCount++;
+                }
+            }
+
+            // Fine full-resolution pass around each coarse candidate (plus small shifts 1..12).
+            bool[] visited = new bool[maxShift + 1];
+            double[] fineScore = new double[maxShift + 1];
+            bool[] fineValid = new bool[maxShift + 1];
+            for (int i = 0; i <= maxShift; i++) fineScore[i] = double.MaxValue;
+
+            // Evaluate shift 0 baseline to guard against stationary jitter.
+            double zFull, zAct; int zCnt;
+            int mTop = topStatic > 0 ? 6 : 0;
+            int mBot = bottomStatic > 0 ? 14 : 0;
+            EvalOverlapFull(a, b, b0, bh, cw, 0, bg0, bg1, bg2, 2, mTop, mBot, out zFull, out zAct, out zCnt);
+            double zeroScore = zCnt > 0 ? (0.35 * zFull + 0.65 * zAct) : zFull;
+
+            double minValidScore = double.MaxValue;
+            int minShiftLimit = Math.Min(12, maxShift);
+            for (int s = 1; s <= minShiftLimit; s++)
+            {
+                if (visited[s]) continue;
+                visited[s] = true;
+                EvaluateCandidate(a, b, b0, bh, cw, s, bg0, bg1, bg2, mTop, mBot, fineScore, fineValid, ref minValidScore);
+            }
+            for (int c = 0; c < candCount; c++)
+            {
+                int center = candIdx[c];
+                int s0 = Math.Max(1, center - 2);
+                int s1 = Math.Min(maxShift, center + 2);
+                for (int s = s0; s <= s1; s++)
+                {
+                    if (visited[s]) continue;
+                    visited[s] = true;
+                    EvaluateCandidate(a, b, b0, bh, cw, s, bg0, bg1, bg2, mTop, mBot, fineScore, fineValid, ref minValidScore);
+                }
+            }
+
+            if (minValidScore == double.MaxValue) return -1;
+            // If stationary (s=0) is strictly better than the best scroll match, content didn't scroll.
+            if (zeroScore + 0.5 < minValidScore) return 0;
+
+            // Among near-best valid candidates, prefer the smallest shift s so repeated
+            // identical paragraphs are never skipped or duplicated.
+            int bestS = -1;
+            for (int s = 1; s <= maxShift; s++)
+            {
+                if (fineValid[s] && fineScore[s] <= minValidScore + 1.5)
+                {
+                    bestS = s;
+                    break;
+                }
+            }
+            if (bestS < 0) return -1;
+
+            // Final exact colStep=1 verification on bestS to be 100% sure.
+            double fFull, fAct; int fCnt;
+            EvalOverlapFull(a, b, b0, bh, cw, bestS, bg0, bg1, bg2, 1, mTop, mBot, out fFull, out fAct, out fCnt);
+            int ovBest = bh - bestS;
+            int minAct = Math.Max(30, ovBest / 4);
+            if (fFull > 5.5 || fAct > 13.0 || fCnt < minAct) return -1;
+            return bestS;
+        }
+
+        private static void EvaluateCandidate(
+            Pixels a, Pixels b, int b0, int bh, int cw, int s,
+            int bg0, int bg1, int bg2, int mTop, int mBot,
+            double[] fineScore, bool[] fineValid, ref double minValidScore)
+        {
+            double fullMae, activeMae;
+            int activeCount;
+            EvalOverlapFull(a, b, b0, bh, cw, s, bg0, bg1, bg2, 2, mTop, mBot, out fullMae, out activeMae, out activeCount);
+            int ov = bh - s;
+            // Because colStep=2 samples half the columns, halve the active-pixel threshold.
+            int minAct = Math.Max(15, ov / 8);
+            if (activeCount >= minAct && fullMae <= 5.0 && activeMae <= 12.0)
+            {
+                double sc = 0.35 * fullMae + 0.65 * activeMae;
+                fineScore[s] = sc;
+                fineValid[s] = true;
+                if (sc < minValidScore) minValidScore = sc;
+            }
         }
 
         public static Bitmap CopyRows(Bitmap src, int y0, int y1)
@@ -467,23 +789,28 @@ namespace KachaPolaroid
         private readonly Form _frameForm;
         private readonly Form _controlForm;
         private readonly Label _statusLabel;
+        private readonly Button _btnMode;
         private readonly Timer _timer;
         private Bitmap _stitched;
         private Bitmap _lastFrame;
+        private Bitmap _pendingFrame;
+        private int _unmatchedStable = 0;
         private int _bandTop = 0;
         private int _bandBottom = 0;
         private int _stitchedBottom = 0;
         private bool _bandStarted = false;
         private int _bottomCount = 0;
-        private int _ticks = 0;
+        private int _autoTicks = 0;
         private int _noMoveScrolls = 0;
         private bool _wheelSentSinceCheck = false;
         private bool _manualMode = false;
+        private bool _ignoreControlBarUntilLeave = false;
         private bool _finished = false;
         private Point _anchor;
         private IntPtr _targetWnd = IntPtr.Zero;
         private const int MaxHeight = 20000;
-        private const int MaxTicks = 80;
+        private const int MaxAutoTicks = 80;
+        private const int ManualIntervalMs = 90;
 
         private Native.LowLevelProc _hookProc;
         private IntPtr _hook = IntPtr.Zero;
@@ -514,7 +841,7 @@ namespace KachaPolaroid
             _controlForm.ShowInTaskbar = false;
             _controlForm.TopMost = true;
             _controlForm.StartPosition = FormStartPosition.Manual;
-            _controlForm.Size = new Size(300, 46);
+            _controlForm.Size = new Size(374, 46);
             _controlForm.BackColor = PixelPalette.Cream;
 
             // Place the control bar where it never covers the capture region:
@@ -550,22 +877,31 @@ namespace KachaPolaroid
 
             _statusLabel = new Label();
             _statusLabel.AutoSize = false;
-            _statusLabel.Bounds = new Rectangle(34, 12, 140, 22);
+            _statusLabel.Bounds = new Rectangle(34, 12, 134, 22);
             _statusLabel.BackColor = Color.Transparent;
             _statusLabel.ForeColor = PixelPalette.Cocoa;
             _statusLabel.Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold);
             _statusLabel.Text = "截长图 · " + screenRegion.Height + " px";
             _controlForm.Controls.Add(_statusLabel);
 
-            Button btnDone = MakePixelBtn("完成", new Rectangle(178, 9, 56, 26), PixelPalette.Mint, PixelPalette.Cocoa);
+            _btnMode = MakePixelBtn("暂停", new Rectangle(172, 9, 74, 26), PixelPalette.CreamShade, PixelPalette.Cocoa);
+            _btnMode.Click += delegate
+            {
+                if (_manualMode) ResumeAutoMode();
+                else EnterManualMode("user clicked pause");
+            };
+            _controlForm.Controls.Add(_btnMode);
+
+            Button btnDone = MakePixelBtn("完成", new Rectangle(250, 9, 56, 26), PixelPalette.Mint, PixelPalette.Cocoa);
             btnDone.Click += delegate { FinishAndPreview(); };
             _controlForm.Controls.Add(btnDone);
 
-            Button btnCancel = MakePixelBtn("取消", new Rectangle(238, 9, 52, 26), PixelPalette.SakuraLight, PixelPalette.Cocoa);
+            Button btnCancel = MakePixelBtn("取消", new Rectangle(310, 9, 54, 26), PixelPalette.SakuraLight, PixelPalette.Cocoa);
             btnCancel.Click += delegate { Cancel(); };
             _controlForm.Controls.Add(btnCancel);
 
             ToolTip tip = new ToolTip();
+            tip.SetToolTip(_btnMode, "暂停 / 继续自动滚屏");
             tip.SetToolTip(btnDone, "完成 (Enter)");
             tip.SetToolTip(btnCancel, "取消 (Esc)");
 
@@ -577,10 +913,14 @@ namespace KachaPolaroid
             };
 
             _timer = new Timer();
-            _timer.Interval = 450;
-            int sp0 = SettingsStore.Current.ScrollSpeed;
-            _timer.Interval = sp0 == 0 ? 650 : (sp0 == 2 ? 320 : 450);
+            _timer.Interval = AutoIntervalMs();
             _timer.Tick += OnTick;
+        }
+
+        private static int AutoIntervalMs()
+        {
+            int sp0 = SettingsStore.Current.ScrollSpeed;
+            return sp0 == 0 ? 650 : (sp0 == 2 ? 320 : 450);
         }
 
         private static Button MakePixelBtn(string text, Rectangle bounds, Color bg, Color fg)
@@ -599,7 +939,6 @@ namespace KachaPolaroid
         }
 
         // Enter / Space = finish, Esc = cancel, regardless of which window has focus.
-        // Keys are passed through (not swallowed) so nothing else changes.
         private IntPtr KeyboardHook(int nCode, IntPtr wParam, IntPtr lParam)
         {
             if (nCode >= 0 && !_finished)
@@ -655,6 +994,46 @@ namespace KachaPolaroid
             _timer.Start();
         }
 
+        private void EnterManualMode(string reason)
+        {
+            if (_manualMode) return;
+            _manualMode = true;
+            _wheelSentSinceCheck = false;
+            _bottomCount = 0;
+            _timer.Interval = ManualIntervalMs;
+            _btnMode.Text = "继续自动";
+            _btnMode.BackColor = PixelPalette.Lemon;
+            _statusLabel.Text = "手动 · " + (_stitched != null ? _stitched.Height : 0) + " px";
+            AppLogger.Log("LongScroll paused for user (manual mode: " + reason + ") height=" + (_stitched != null ? _stitched.Height : 0));
+        }
+
+        private void ResumeAutoMode()
+        {
+            if (!_manualMode || _finished) return;
+            _manualMode = false;
+            _anchor = Cursor.Position;
+            _ignoreControlBarUntilLeave = CursorNearControlBar();
+            _bottomCount = 0;
+            _noMoveScrolls = 0;
+            _unmatchedStable = 0;
+            ClearPendingFrame();
+            _timer.Interval = AutoIntervalMs();
+            _btnMode.Text = "暂停";
+            _btnMode.BackColor = PixelPalette.CreamShade;
+            _statusLabel.Text = "截长图 · " + (_stitched != null ? _stitched.Height : 0) + " px";
+            AppLogger.Log("LongScroll resumed auto mode height=" + (_stitched != null ? _stitched.Height : 0));
+            SendScroll();
+        }
+
+        private void ClearPendingFrame()
+        {
+            if (_pendingFrame != null)
+            {
+                _pendingFrame.Dispose();
+                _pendingFrame = null;
+            }
+        }
+
         private bool CursorNearControlBar()
         {
             Rectangle r = _controlForm.Bounds;
@@ -667,7 +1046,7 @@ namespace KachaPolaroid
             Point c = Cursor.Position;
             int dx = c.X - _anchor.X;
             int dy = c.Y - _anchor.Y;
-            return dx * dx + dy * dy > 40 * 40;
+            return dx * dx + dy * dy > 80 * 80;
         }
 
         private bool _usedPost = false;
@@ -684,11 +1063,12 @@ namespace KachaPolaroid
         private bool SendScroll()
         {
             if (_manualMode) return false;
-            if (CursorNearControlBar() || CursorMovedAway())
+            if (_ignoreControlBarUntilLeave && !CursorNearControlBar())
+                _ignoreControlBarUntilLeave = false;
+
+            if ((!_ignoreControlBarUntilLeave && CursorNearControlBar()) || CursorMovedAway())
             {
-                _manualMode = true;
-                _statusLabel.Text = "手动 · " + _stitched.Height + " px";
-                AppLogger.Log("LongScroll paused for user (manual mode) height=" + _stitched.Height);
+                EnterManualMode("cursor moved");
                 return false;
             }
 
@@ -718,7 +1098,7 @@ namespace KachaPolaroid
         private void OnTick(object sender, EventArgs e)
         {
             if (_finished) return;
-            _ticks++;
+            if (!_manualMode) _autoTicks++;
 
             Bitmap frame = Native.CaptureScreenRegion(_screenRegion);
             double changed = ImageStitcher.MiddleBandChangedFraction(_lastFrame, frame);
@@ -729,14 +1109,13 @@ namespace KachaPolaroid
             if (sameSize)
             {
                 ImageStitcher.DetectStaticBands(_lastFrame, frame, out pairTop, out pairBottom);
-                // Bands only grow during a session so a band missed on one pair stays excluded.
                 int useTop = Math.Max(_bandTop, pairTop);
                 int useBottom = Math.Max(_bandBottom, pairBottom);
                 shift = ImageStitcher.FindScrollShift(_lastFrame, frame, useTop, useBottom, out identical);
             }
             else identical = false;
 
-            bool moved = changed >= 0.005 && !identical;
+            bool moved = changed >= 0.002 && !identical;
             bool bottomCandidate = !moved || (shift == 0);
 
             if (_wheelSentSinceCheck)
@@ -754,14 +1133,14 @@ namespace KachaPolaroid
                 bool accepted = false;
                 if (sameSize && shift > 0)
                 {
+                    _unmatchedStable = 0;
+                    ClearPendingFrame();
                     _bandTop = Math.Max(_bandTop, pairTop);
                     _bandBottom = Math.Max(_bandBottom, pairBottom);
                     int h = frame.Height;
                     int bandEnd = h - _bandBottom; // exclusive end of the scrolling band
                     if (!_bandStarted)
                     {
-                        // First accepted scroll: keep the first frame only down to the bottom of
-                        // the scrolling band (fixed bottom bar / floating button come back at the end).
                         Bitmap head = ImageStitcher.CopyRows(_stitched, 0, bandEnd);
                         _stitched.Dispose();
                         _stitched = head;
@@ -770,17 +1149,75 @@ namespace KachaPolaroid
                     }
                     else if (_bandBottom > _stitchedBottom)
                     {
-                        // Bottom band grew (e.g. floating button detected): drop rows that now belong to it.
                         _stitched = ImageStitcher.TrimBottom(_stitched, _bandBottom - _stitchedBottom);
                         _stitchedBottom = _bandBottom;
                     }
                     if (shift > 2 && bandEnd - shift >= 0 && _stitched.Height + shift <= MaxHeight)
                     {
-                        // Append only newly revealed rows inside the scrolling band.
                         _stitched = ImageStitcher.AppendRows(_stitched, frame, bandEnd - shift, bandEnd);
                     }
                     accepted = true;
                 }
+                else if (sameSize && shift < 0 && _manualMode)
+                {
+                    // In manual mode, check if the user scrolled slightly back UP (ignore if so).
+                    bool upIdent;
+                    int useTop = Math.Max(_bandTop, pairTop);
+                    int useBottom = Math.Max(_bandBottom, pairBottom);
+                    int upShift = ImageStitcher.FindScrollShift(frame, _lastFrame, useTop, useBottom, out upIdent);
+                    if (upShift > 0)
+                    {
+                        // User scrolled upward; keep _lastFrame as the lowest watermark.
+                        _unmatchedStable = 0;
+                        ClearPendingFrame();
+                    }
+                    else
+                    {
+                        // User jumped past the overlap window (e.g. fast scrollbar drag).
+                        // Wait until the frame stabilizes for 3 consecutive ticks, then gap-append
+                        // so the session never wedges and drops all subsequent content.
+                        if (_pendingFrame != null && ImageStitcher.MiddleBandChangedFraction(_pendingFrame, frame) < 0.004)
+                        {
+                            _unmatchedStable++;
+                        }
+                        else
+                        {
+                            ClearPendingFrame();
+                            _pendingFrame = new Bitmap(frame);
+                            _unmatchedStable = 1;
+                        }
+                        if (_unmatchedStable >= 3)
+                        {
+                            _bandTop = Math.Max(_bandTop, pairTop);
+                            _bandBottom = Math.Max(_bandBottom, pairBottom);
+                            int h = frame.Height;
+                            int bandEnd = h - _bandBottom;
+                            if (!_bandStarted)
+                            {
+                                Bitmap head = ImageStitcher.CopyRows(_stitched, 0, bandEnd);
+                                _stitched.Dispose();
+                                _stitched = head;
+                                _bandStarted = true;
+                                _stitchedBottom = _bandBottom;
+                            }
+                            else if (_bandBottom > _stitchedBottom)
+                            {
+                                _stitched = ImageStitcher.TrimBottom(_stitched, _bandBottom - _stitchedBottom);
+                                _stitchedBottom = _bandBottom;
+                            }
+                            int addRows = bandEnd - _bandTop;
+                            if (addRows > 0 && _stitched.Height + addRows <= MaxHeight)
+                            {
+                                _stitched = ImageStitcher.AppendRows(_stitched, frame, _bandTop, bandEnd);
+                            }
+                            AppLogger.Log("LongScroll manual gap-append rows=" + addRows + " height=" + _stitched.Height);
+                            _unmatchedStable = 0;
+                            ClearPendingFrame();
+                            accepted = true;
+                        }
+                    }
+                }
+
                 if (accepted)
                 {
                     _lastFrame.Dispose();
@@ -798,29 +1235,23 @@ namespace KachaPolaroid
                 frame.Dispose();
             }
 
-            if (_bottomCount >= 2)
+            if (!_manualMode && _bottomCount >= 2)
             {
                 if (!_sawMotion)
                 {
-                    // Nothing ever moved: either the page cannot scroll, or posted wheel was ignored.
                     _bottomCount = 0;
-                    if (!_manualMode)
-                    {
-                        _manualMode = true;
-                        _statusLabel.Text = "手动 · " + _stitched.Height + " px";
-                        AppLogger.Log("LongScroll no motion; switched to manual. ticks=" + _ticks);
-                    }
+                    EnterManualMode("no auto motion");
                 }
                 else
                 {
-                    AppLogger.Log("LongScroll bottom detected height=" + _stitched.Height + " ticks=" + _ticks);
+                    AppLogger.Log("LongScroll bottom detected height=" + _stitched.Height + " ticks=" + _autoTicks);
                     FinishAndPreview();
                     return;
                 }
             }
-            if (_ticks >= MaxTicks || _stitched.Height >= MaxHeight)
+            if ((!_manualMode && _autoTicks >= MaxAutoTicks) || _stitched.Height >= MaxHeight)
             {
-                AppLogger.Log("LongScroll cap reached height=" + _stitched.Height + " ticks=" + _ticks);
+                AppLogger.Log("LongScroll cap reached height=" + _stitched.Height + " ticks=" + _autoTicks);
                 FinishAndPreview();
                 return;
             }
@@ -833,9 +1264,7 @@ namespace KachaPolaroid
                     _noMoveScrolls++;
                     if (_noMoveScrolls >= 3)
                     {
-                        // Cannot scroll this window automatically; let the user scroll manually and press 完成.
-                        _manualMode = true;
-                        _statusLabel.Text = "手动 · " + _stitched.Height + " px";
+                        EnterManualMode("cannot post scroll");
                     }
                 }
             }
@@ -884,6 +1313,7 @@ namespace KachaPolaroid
             try { _timer.Dispose(); } catch { }
             try { _frameForm.Close(); _frameForm.Dispose(); } catch { }
             try { _controlForm.Close(); _controlForm.Dispose(); } catch { }
+            try { ClearPendingFrame(); } catch { }
             try { if (_lastFrame != null) _lastFrame.Dispose(); } catch { }
             try { if (_stitched != null) _stitched.Dispose(); } catch { }
             if (LongScrollKeeper.Current == this) LongScrollKeeper.Current = null;
